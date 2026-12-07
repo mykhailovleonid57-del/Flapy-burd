@@ -1,54 +1,205 @@
+import random
+from contextlib import ExitStack
+from pathlib import Path
+
+import numpy as np
 import pygame
 import pygame_gui
-from pathlib import Path
+
+try:
+    import sounddevice as sd
+except (ImportError, OSError):
+    sd = None
+
 
 width, height = 800, 400
 
-running = True
+# Налаштування з презентації
+fs = 16000
+block = 256
+mic_level = 0.0
+THRESH = 0.01
+IMPULSE = -8.0
+gravity = 0.6
 
-game = 0
-
-score = 0
-
-pygame.init()
-screen = pygame.display.set_mode((width, height))
-clock = pygame.time.Clock()
-
-
-
-manager = pygame_gui.UIManager(
-    (width, height),
-    str(Path(__file__).with_name("theme.json"))
-)
-
-button1 = pygame_gui.elements.UIButton(
-    relative_rect=pygame.Rect((290, 150), (200, 100)),
-    text="Грати",
-    manager=manager
-)
+PIPE_WIDTH = 64
+PIPE_GAP = 144
+PIPE_DISTANCE = 245
+PIPE_SPEED = 6
+BOUNCE_FRAMES = 15
 
 
+def audio_cb(indata, frames, time, status):
+    global mic_level
+    if status:
+        return
 
-while running:
-    time_delta = clock.tick(60) / 1000.0
-    for event in pygame.event.get():
-        if event.type == pygame.QUIT:
-            running = False
-
-        manager.process_events(event)
-
-        if event.type == pygame_gui.UI_BUTTON_PRESSED:
-            if event.ui_element == button1:
-                game = 1
-                    
-            
-    manager.update(time_delta)
-    screen.fill((38, 157, 217))
-
-    if game == 0:
-        manager.draw_ui(screen)
-    pygame.display.flip()
+    rms = float(np.sqrt(np.mean(indata ** 2)))
+    mic_level = 0.85 * mic_level + 0.15 * rms
 
 
+class PipePair:
+    def __init__(self, x):
+        gap_top = random.randint(65, height - PIPE_GAP - 65)
+        gap_bottom = gap_top + PIPE_GAP
+        self.top = pygame.Rect(x, 0, PIPE_WIDTH, gap_top)
+        self.bottom = pygame.Rect(x, gap_bottom, PIPE_WIDTH, height - gap_bottom)
+        self.scored = False
 
-pygame.quit()
+    def move(self, dx):
+        self.top.x += dx
+        self.bottom.x += dx
+
+    def touches(self, bird):
+        return bird.colliderect(self.top) or bird.colliderect(self.bottom)
+
+    def draw(self, screen):
+        for pipe in (self.top, self.bottom):
+            pygame.draw.rect(screen, (25, 66, 92), pipe, border_radius=6)
+            pygame.draw.line(
+                screen, (95, 193, 203),
+                (pipe.left + 8, pipe.top + 6),
+                (pipe.left + 8, pipe.bottom - 6), 4
+            )
+
+
+def draw_bird(screen, bird):
+    pygame.draw.ellipse(screen, (244, 246, 252), bird)
+    wing = pygame.Rect(bird.x + 4, bird.y + 11, 17, 9)
+    pygame.draw.ellipse(screen, (112, 100, 211), wing)
+    pygame.draw.circle(screen, (25, 43, 67), (bird.x + 23, bird.y + 7), 3)
+    pygame.draw.polygon(
+        screen, (239, 139, 91),
+        [(bird.right - 5, bird.y + 11), (bird.right, bird.y + 14),
+         (bird.right - 5, bird.y + 16)]
+    )
+
+
+def main():
+    pygame.init()
+    screen = pygame.display.set_mode((width, height))
+    pygame.display.set_caption("Пташка на голосі")
+    clock = pygame.time.Clock()
+    title_font = pygame.font.SysFont("arial,dejavusans", 34, bold=True)
+    font = pygame.font.SysFont("arial,dejavusans", 20)
+
+    theme_path = Path(__file__).with_name("theme.json")
+    manager = pygame_gui.UIManager(
+        (width, height),
+        str(theme_path) if theme_path.is_file() else None
+    )
+    button1 = pygame_gui.elements.UIButton(
+        relative_rect=pygame.Rect((290, 150), (200, 100)),
+        text="Грати",
+        manager=manager
+    )
+
+    running = True
+    game = 0
+    score = 0
+    bird = pygame.Rect(140, height // 2 - 12, 32, 24)
+    y_vel = 0.0
+    pipes = [PipePair(550)]
+    wait = 0
+    microphone_on = False
+
+    try:
+        # Потік відкривається після натискання «Грати» і закривається з грою.
+        with ExitStack() as resources:
+            while running:
+                time_delta = clock.tick(60) / 1000.0
+                jump = False
+
+                for event in pygame.event.get():
+                    if event.type == pygame.QUIT:
+                        running = False
+                        break
+
+                    if game == 0:
+                        manager.process_events(event)
+                        if event.type == pygame_gui.UI_BUTTON_PRESSED and event.ui_element == button1:
+                            game = 1
+                            button1.hide()
+                            if sd is not None:
+                                try:
+                                    resources.enter_context(sd.InputStream(
+                                        samplerate=fs, channels=1, blocksize=block,
+                                        callback=audio_cb
+                                    ))
+                                    microphone_on = True
+                                except sd.PortAudioError:
+                                    pass
+                            if not microphone_on:
+                                print("Мікрофон недоступний. Для стрибка натискай пробіл.")
+                    elif event.type == pygame.KEYDOWN and event.key == pygame.K_SPACE:
+                        jump = True
+
+                if not running:
+                    break
+
+                screen.fill((38, 157, 217))
+
+                if game == 0:
+                    title = title_font.render("Пташка на голосі", True, (255, 255, 255))
+                    screen.blit(title, title.get_rect(center=(width // 2, 100)))
+                    manager.update(time_delta)
+                    manager.draw_ui(screen)
+                else:
+                    if jump or (microphone_on and mic_level > THRESH):
+                        y_vel = IMPULSE
+                    y_vel += gravity
+                    bird.y += int(y_vel)
+
+                    # На верхній і нижній межі обнуляємо швидкість.
+                    if bird.top < 0:
+                        bird.top = 0
+                        y_vel = 0.0
+                    elif bird.bottom > height:
+                        bird.bottom = height
+                        y_vel = 0.0
+
+                    if wait > 0:
+                        # Труби йдуть праворуч, тому пташка віддаляється від них.
+                        for pipe in pipes:
+                            pipe.move(8)
+                        wait -= 1
+                    else:
+                        for pipe in pipes:
+                            pipe.move(-PIPE_SPEED)
+
+                        if any(pipe.touches(bird) for pipe in pipes):
+                            wait = BOUNCE_FRAMES
+
+                        for pipe in pipes:
+                            if not pipe.scored and pipe.top.right <= bird.left:
+                                pipe.scored = True
+                                score += 1
+
+                        if pipes[-1].top.x <= width - (PIPE_DISTANCE + 10):
+                            pipes.append(PipePair(width))
+                        pipes = [pipe for pipe in pipes if pipe.top.right > 0]
+
+                    for pipe in pipes:
+                        pipe.draw(screen)
+                    draw_bird(screen, bird)
+
+                    score_text = title_font.render(f"Рахунок {score}", True, (255, 255, 255))
+                    screen.blit(score_text, (16, 12))
+
+                    if microphone_on:
+                        hint = "Говори, щоб підлетіти · пробіл теж працює"
+                        pygame.draw.rect(screen, (25, 66, 92), (16, 376, 100, 8))
+                        level_width = int(min(mic_level / (THRESH * 2), 1) * 100)
+                        pygame.draw.rect(screen, (163, 240, 219), (16, 376, level_width, 8))
+                    else:
+                        hint = "Мікрофон недоступний · стрибок на пробіл"
+
+                    screen.blit(font.render(hint, True, (255, 255, 255)), (130, 367))
+
+                pygame.display.flip()
+    finally:
+        pygame.quit()
+
+
+if __name__ == "__main__":
+    main()
